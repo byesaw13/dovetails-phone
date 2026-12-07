@@ -2,6 +2,7 @@ package services.dovetails.phone
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -22,13 +23,36 @@ object LastFix {
 class BluetoothWatcher : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!canRead(context)) return
-        val connected = when (intent.action) {
-            BluetoothDevice.ACTION_ACL_CONNECTED -> true
-            BluetoothDevice.ACTION_ACL_DISCONNECTED -> false
-            else -> return
+        when (intent.action) {
+            BluetoothAdapter.ACTION_STATE_CHANGED -> onRadioOff(context, intent)
+            BluetoothDevice.ACTION_ACL_CONNECTED -> onLink(context, intent, true)
+            BluetoothDevice.ACTION_ACL_DISCONNECTED -> onLink(context, intent, false)
         }
+    }
+
+    /** The radio switch does not send a per-device disconnect. Leave the remembered truck. */
+    private fun onRadioOff(context: Context, intent: Intent) {
+        val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+        if (state != BluetoothAdapter.STATE_OFF) return
+        val prefs = Prefs(context)
+        val mac = Logic.truckToLeaveWhenRadioOff(prefs.linkedTruckMac) ?: return
+        prefs.linkedTruckMac = null
+        queue(context, "vehicle_disconnect", mac)
+    }
+
+    private fun onLink(context: Context, intent: Intent, connected: Boolean) {
         val mac = address(intent) ?: return
         val kind = Logic.vehicleEventKind(mac, connected) ?: return
+        val prefs = Prefs(context)
+        if (connected) {
+            prefs.linkedTruckMac = mac
+        } else if (prefs.linkedTruckMac.equals(mac, ignoreCase = true)) {
+            prefs.linkedTruckMac = null
+        }
+        queue(context, kind, mac)
+    }
+
+    private fun queue(context: Context, kind: String, mac: String) {
         val prefs = Prefs(context)
         val queued = Logic.queuedLocation(prefs.deviceId, kind, System.currentTimeMillis(), mac, LastFix.current)
         Store.get(context).addEvent(queued.id, "location", queued.payload)
@@ -62,6 +86,7 @@ class BluetoothWatcher : BroadcastReceiver() {
             val filter = IntentFilter().apply {
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+                addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
             }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

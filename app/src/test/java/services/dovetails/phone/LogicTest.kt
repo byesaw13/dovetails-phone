@@ -199,6 +199,15 @@ class LogicTest {
     }
 
     @Test
+    fun turningThePhoneRadioOffLeavesTheLinkedTruck() {
+        assertEquals("00:22:A0:A6:49:0D", Logic.truckToLeaveWhenRadioOff("00:22:a0:a6:49:0d"))
+        assertEquals("30:C3:D9:19:1E:C3", Logic.truckToLeaveWhenRadioOff("30:C3:D9:19:1E:C3"))
+        assertNull(Logic.truckToLeaveWhenRadioOff("AA:BB:CC:DD:EE:FF"))
+        assertNull(Logic.truckToLeaveWhenRadioOff(null))
+        assertNull(Logic.truckToLeaveWhenRadioOff("  "))
+    }
+
+    @Test
     fun aCoarseFixIsNotSent() {
         val coarse = Logic.Fix(43.0, -72.0, now, 80f)
         assertFalse(Logic.shouldSendFix(null, coarse, 0.0))

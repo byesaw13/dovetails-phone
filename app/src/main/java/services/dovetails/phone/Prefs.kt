@@ -69,6 +69,16 @@ class Prefs(context: Context) {
         get() = p.getString("last_error", "") ?: ""
         set(v) = p.edit().putString("last_error", v).apply()
 
+    /** Truck radio linked right now. Cleared when it drops or the phone radio turns off. */
+    var linkedTruckMac: String?
+        get() = p.getString("linked_truck_mac", null)?.takeIf { it.isNotBlank() }
+        set(v) {
+            val edit = p.edit()
+            if (v.isNullOrBlank()) edit.remove("linked_truck_mac")
+            else edit.putString("linked_truck_mac", v.trim().uppercase())
+            edit.apply()
+        }
+
     val configured: Boolean get() = serverUrl.isNotBlank() && apiKey.isNotBlank()
 
     companion object {

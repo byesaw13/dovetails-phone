@@ -203,9 +203,21 @@ object Logic {
     val TRUCK_RADIOS = setOf("00:22:A0:A6:49:0D", "30:C3:D9:19:1E:C3")
 
     fun vehicleEventKind(mac: String?, connected: Boolean): String? {
-        val key = mac?.trim()?.uppercase() ?: return null
+        val key = truckMac(mac) ?: return null
         if (key !in TRUCK_RADIOS) return null
         return if (connected) "vehicle_connect" else "vehicle_disconnect"
+    }
+
+    /**
+     * Truck to mark as left when the phone's Bluetooth radio turns off.
+     * Android does not send a per-device disconnect for that switch.
+     * Null when nothing linked was a truck.
+     */
+    fun truckToLeaveWhenRadioOff(linkedMac: String?): String? = truckMac(linkedMac)
+
+    private fun truckMac(mac: String?): String? {
+        val key = mac?.trim()?.uppercase() ?: return null
+        return if (key in TRUCK_RADIOS) key else null
     }
 
     data class Fix(val lat: Double, val lng: Double, val timeMs: Long, val accuracyM: Float)
