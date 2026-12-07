@@ -12,7 +12,7 @@ The signed APK is published from this repo when `main` builds:
 
 `https://github.com/byesaw13/dovetails-phone/releases/download/phone-<version>/dovetails-phone-<version>.apk`
 
-Current file: [dovetails-phone-1.2.0.apk](https://github.com/byesaw13/dovetails-phone/releases/download/phone-1.2.0/dovetails-phone-1.2.0.apk).
+Current file: [dovetails-phone-1.2.1.apk](https://github.com/byesaw13/dovetails-phone/releases/download/phone-1.2.1/dovetails-phone-1.2.1.apk).
 
 If Android says the package conflicts with the installed app, uninstall Dovetails Phone first, then install this file. Calls and texts already stored on the server stay.
 
