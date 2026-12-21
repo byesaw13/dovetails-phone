@@ -3,8 +3,11 @@ package services.dovetails.phone
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.database.Cursor
 import android.net.Uri
 import android.provider.CallLog
+import android.provider.Telephony
+import android.util.Log
 import org.json.JSONObject
 
 /**
@@ -37,18 +40,23 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
         val uri = Uri.parse("content://sms")
         if (prefs.smsCheckpoint < 0) prefs.smsCheckpoint = baselineId(uri, "_id", "date")
         val start = prefs.smsCheckpoint
+        val notifiedThrough = prefs.smsNotifiedThrough
+        var notifiedMax = maxOf(notifiedThrough, start)
         val rows = mutableListOf<Logic.SmsRow>()
-        context.contentResolver.query(
+        queryWithSim(
             uri,
             arrayOf("_id", "type", "address", "body", "date"),
+            Telephony.Sms.SUBSCRIPTION_ID,
             "_id > ?", arrayOf(start.toString()), "_id ASC",
         )?.use { c ->
+            val subCol = c.getColumnIndex(Telephony.Sms.SUBSCRIPTION_ID)
             while (c.moveToNext()) {
                 val id = c.getLong(0)
                 val type = c.getInt(1)
                 val address = c.getString(2)
                 val body = c.getString(3) ?: ""
                 val date = c.getLong(4)
+                val subId = if (subCol < 0 || c.isNull(subCol)) -1 else c.getInt(subCol)
                 rows += Logic.SmsRow(id, type, date)
                 val direction = Logic.smsDirection(type) ?: continue
                 if (!Logic.isPhoneNumber(address) || body.isBlank()) continue
@@ -62,6 +70,7 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
                             .put("external_id", "phone-sms-in:$eventId")
                             .toString(),
                     )
+                    if (Logic.notifyNewRow(id, notifiedThrough, start)) customerText(address, body, date, subId)
                 } else {
                     store.addEvent(
                         eventId, "sms_out",
@@ -72,9 +81,12 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
                             .put("sent_at", Logic.iso(date))
                             .toString(),
                     )
+                    if (Logic.notifyNewRow(id, notifiedThrough, start)) ownText(address, date, subId)
                 }
+                notifiedMax = maxOf(notifiedMax, id)
             }
         }
+        prefs.smsNotifiedThrough = notifiedMax
         prefs.smsCheckpoint = Logic.nextSmsCheckpoint(rows, start, System.currentTimeMillis())
     }
 
@@ -96,10 +108,13 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
         val revisit = prefs.mmsRevisit
         val rows = mutableListOf<Logic.MmsRow>()
         val columns = arrayOf("_id", "msg_box", "m_type", "date")
+        val subIds = mutableMapOf<Long, Int>()
         fun read(selection: String, args: Array<String>) {
-            context.contentResolver.query(uri, columns, selection, args, "_id ASC")?.use { c ->
+            queryWithSim(uri, columns, Telephony.Mms.SUBSCRIPTION_ID, selection, args, "_id ASC")?.use { c ->
+                val subCol = c.getColumnIndex(Telephony.Mms.SUBSCRIPTION_ID)
                 while (c.moveToNext()) {
                     rows += Logic.MmsRow(c.getLong(0), c.getInt(1), c.getInt(2), Logic.mmsDateMs(c.getLong(3)))
+                    subIds[c.getLong(0)] = if (subCol < 0 || c.isNull(subCol)) -1 else c.getInt(subCol)
                 }
             }
         }
@@ -128,7 +143,9 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
                         .put("external_id", "phone-sms-in:$eventId")
                         .toString(),
                 )
+                customerText(sender, body, row.dateMs, subIds[row.id] ?: -1)
             } else {
+                if (!group) recipients.firstOrNull()?.let { ownText(it, row.dateMs, subIds[row.id] ?: -1) }
                 recipients.forEachIndexed { i, to ->
                     val id = if (recipients.size == 1) eventId else "$eventId:$i"
                     store.addEvent(
@@ -146,6 +163,48 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
         // Queue first, then move the checkpoint and the revisit list.
         prefs.mmsRevisit = plan.revisit
         prefs.mmsCheckpoint = plan.checkpoint
+    }
+
+    /**
+     * The query plus the SIM column. A phone whose provider has no SIM column
+     * still scans (every text then counts as the business SIM): the upload
+     * must never depend on it.
+     */
+    private fun queryWithSim(
+        uri: Uri, columns: Array<String>, simColumn: String,
+        selection: String, args: Array<String>, order: String,
+    ): Cursor? = try {
+        context.contentResolver.query(uri, columns + simColumn, selection, args, order)
+    } catch (e: Exception) {
+        Log.w("DovetailsPhone", "no SIM column on $uri", e)
+        context.contentResolver.query(uri, columns, selection, args, order)
+    }
+
+    /**
+     * TASK-289: a fresh customer text on the business SIM posts that person's
+     * quiet notification at once, from the phone's own data. A notification
+     * problem never stops the scan.
+     */
+    private fun customerText(phone: String, body: String, dateMs: Long, subId: Int) {
+        if (!Logic.quietOnCustomerText(dateMs, System.currentTimeMillis(), subId, prefs.subscriptionId, phone)) return
+        try {
+            Conversations.onCustomerText(context, phone, body, dateMs)
+        } catch (e: Exception) {
+            Log.w("DovetailsPhone", "quiet notification failed", e)
+        }
+    }
+
+    /** TASK-289: Nick texted this number himself: its notification goes at once. */
+    private fun ownText(phone: String, dateMs: Long, subId: Int) {
+        val key = Logic.conversationKey(phone) ?: return
+        val now = System.currentTimeMillis()
+        val fromOutbox = store.sentFromOutboxTo(phone, dateMs - Logic.OUTBOX_MATCH_MS)
+        if (!Logic.cancelOnOwnText(dateMs, now, subId, prefs.subscriptionId, fromOutbox)) return
+        try {
+            Conversations.onOwnText(context, key, dateMs)
+        } catch (e: Exception) {
+            Log.w("DovetailsPhone", "cancel notification failed", e)
+        }
     }
 
     private fun mmsAddresses(mmsId: Long): List<Logic.MmsAddr> {

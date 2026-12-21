@@ -277,4 +277,183 @@ object Logic {
     }
 
     private fun jsonNumber(value: Double): String = value.toString()
+
+    // ── Conversation notifications (TASK-289) ──────────────────────────────
+
+    /** High importance: the FSM says this conversation needs you. */
+    const val CHANNEL_ALERTS = "customer_alerts"
+    /** Low importance: every customer text, silent. */
+    const val CHANNEL_QUIET = "customer_texts_quiet"
+    /** 1.2.x: one loud notification per text. Deleted on upgrade. */
+    const val CHANNEL_OLD_CUSTOMER = "customer_texts"
+
+    /** Texts kept in one notification. */
+    const val THREAD_MAX = 6
+    /**
+     * Only texts this recent post or cancel a notification. The first scan
+     * after install reads 7 days back; those must not light up the phone.
+     */
+    const val FRESH_TEXT_MS = 30 * 60 * 1000L
+    /** Phone clocks and the provider's date can be a little ahead. */
+    private const val CLOCK_SKEW_MS = 5 * 60 * 1000L
+    /** The same text seen from the phone and from the server is one message. */
+    private const val SAME_MESSAGE_MS = 15 * 60 * 1000L
+    /** A Sent-folder text this close after an outbox send to the number is that send. */
+    const val OUTBOX_MATCH_MS = 2 * 60 * 1000L
+    /** Android shows at most three buttons on a notification. */
+    const val MAX_ACTIONS = 3
+
+    /**
+     * One notification per conversation, keyed by the other person's number:
+     * the last 10 digits, so +1 (603) 555-0148 and 6035550148 are the same
+     * conversation. Null for short codes, emails and "Unknown".
+     */
+    fun conversationKey(phone: String?): String? {
+        if (!isPhoneNumber(phone)) return null
+        val digits = phone!!.filter { it.isDigit() }
+        return digits.takeLast(10)
+    }
+
+    /** Stable notification id for a conversation, clear of the service ids (1 and 2). */
+    fun notificationId(key: String): Int {
+        val h = "conversation:$key".hashCode()
+        return if (h in 0..99) h + 100 else h
+    }
+
+    enum class Kind { QUIET, ALERT, REMINDER }
+
+    /** The server's `kind`. Null for `clear` and anything unknown. */
+    fun serverKind(kind: String?): Kind? = when (kind) {
+        "alert" -> Kind.ALERT
+        "reminder" -> Kind.REMINDER
+        else -> null
+    }
+
+    /**
+     * Which channel a post goes on. An alert or reminder rings on the alerts
+     * channel. A new text in a conversation whose alert is still showing stays
+     * on the alerts channel (and does not ring again, see [onlyAlertOnce]);
+     * otherwise it is quiet.
+     */
+    fun channelFor(kind: Kind, showingChannel: String?): String = when (kind) {
+        Kind.ALERT, Kind.REMINDER -> CHANNEL_ALERTS
+        Kind.QUIET -> if (showingChannel == CHANNEL_ALERTS) CHANNEL_ALERTS else CHANNEL_QUIET
+    }
+
+    /**
+     * True when the post must not ring: every quiet post, and a server alert
+     * the phone already showed (same alert id, e.g. offered again after a lost ack).
+     * A new alert or reminder for the conversation rings.
+     */
+    fun onlyAlertOnce(kind: Kind, newAlertId: String?, shownAlertId: String?): Boolean = when (kind) {
+        Kind.QUIET -> true
+        Kind.ALERT, Kind.REMINDER -> newAlertId != null && newAlertId == shownAlertId
+    }
+
+    enum class Action { REPLY, SEND_SUGGESTION, MARK_DONE, CALL }
+
+    /**
+     * Buttons, most useful first, at most three (Android's limit): Reply,
+     * Send suggested reply (only with a suggestion), Mark done (only when the
+     * FSM conversation is known), Call. Call drops off when all four apply;
+     * tapping the notification opens the conversation, which has Call.
+     */
+    fun actionsFor(phone: String?, suggestion: String?, conversationId: String?): List<Action> = buildList {
+        val canText = conversationKey(phone) != null
+        if (canText) add(Action.REPLY)
+        if (canText && !suggestion.isNullOrBlank()) add(Action.SEND_SUGGESTION)
+        if (!conversationId.isNullOrBlank()) add(Action.MARK_DONE)
+        if (canText) add(Action.CALL)
+    }.take(MAX_ACTIONS)
+
+    /** Recent enough to post or cancel a notification (not backfill). */
+    fun freshText(dateMs: Long, nowMs: Long): Boolean =
+        dateMs <= nowMs + CLOCK_SKEW_MS && nowMs - dateMs <= FRESH_TEXT_MS
+
+    /** -1 means unknown (or no SIM chosen): treat it as the business SIM. */
+    fun onBusinessSim(rowSubscriptionId: Int, chosenSubscriptionId: Int): Boolean =
+        chosenSubscriptionId < 0 || rowSubscriptionId < 0 || rowSubscriptionId == chosenSubscriptionId
+
+    /** A received text posts (or updates) that person's quiet notification. */
+    fun quietOnCustomerText(dateMs: Long, nowMs: Long, rowSub: Int, chosenSub: Int, phone: String?): Boolean =
+        conversationKey(phone) != null && freshText(dateMs, nowMs) && onBusinessSim(rowSub, chosenSub)
+
+    /**
+     * Nick's own text to a number takes its notification away at once. Texts
+     * the FSM sent through the outbox (on-the-way, reminders) are not a reply.
+     */
+    fun cancelOnOwnText(dateMs: Long, nowMs: Long, rowSub: Int, chosenSub: Int, fromOutbox: Boolean): Boolean =
+        !fromOutbox && freshText(dateMs, nowMs) && onBusinessSim(rowSub, chosenSub)
+
+    /**
+     * SMS rows are re-read while the upload checkpoint waits behind a text
+     * still sending. A row's notification effect runs once: only rows past
+     * the last one handled (or past the checkpoint the scan started from).
+     */
+    fun notifyNewRow(rowId: Long, notifiedThrough: Long, scanStart: Long): Boolean =
+        rowId > maxOf(notifiedThrough, scanStart)
+
+    /**
+     * SMS and MMS are scanned one after the other, so effects can arrive out
+     * of order. A customer text older than Nick's last text to them is
+     * already answered: no notification.
+     */
+    fun applyCustomerText(dateMs: Long, lastOwnTextAt: Long): Boolean = dateMs > lastOwnTextAt
+
+    /** Nick's text cancels only if no customer text came after it. */
+    fun applyOwnText(dateMs: Long, lastCustomerTextAt: Long): Boolean = dateMs >= lastCustomerTextAt
+
+    /** One message in a conversation notification. */
+    data class Msg(val fromCustomer: Boolean, val text: String, val atMs: Long)
+
+    /**
+     * Old and new messages, oldest first, the last [max]. The same text from
+     * the same side within 15 minutes is one message (the phone's copy and
+     * the server's copy of one text).
+     */
+    fun mergeThread(old: List<Msg>, new: List<Msg>, max: Int = THREAD_MAX): List<Msg> {
+        val out = mutableListOf<Msg>()
+        for (m in (old + new).filter { it.text.isNotBlank() }.sortedBy { it.atMs }) {
+            val dup = out.any {
+                it.fromCustomer == m.fromCustomer && it.text.trim() == m.text.trim() &&
+                    kotlin.math.abs(it.atMs - m.atMs) <= SAME_MESSAGE_MS
+            }
+            if (!dup) out += m
+        }
+        return out.takeLast(max)
+    }
+
+    /**
+     * The customer's name from the FSM title: "Job request: Karen Smith" or
+     * "Karen Smith is waiting on a reply (4h)". Null when it is not there.
+     */
+    fun nameFromTitle(title: String?): String? {
+        val t = title?.trim().orEmpty()
+        if (t.isEmpty()) return null
+        Regex("^(.+?) is waiting on a reply \\(\\d+h\\)$").find(t)?.let { return it.groupValues[1].trim().ifEmpty { null } }
+        val colon = t.indexOf(": ")
+        if (colon > 0) return t.substring(colon + 2).trim().ifEmpty { null }
+        return null
+    }
+
+    /** "(603) 555-0148" for a 10-digit number, else the number as given. */
+    fun formatPhone(phone: String?): String {
+        val d = phone?.filter { it.isDigit() }.orEmpty()
+        val ten = if (d.length == 11 && d.startsWith("1")) d.drop(1) else d
+        return if (ten.length == 10) "(${ten.substring(0, 3)}) ${ten.substring(3, 6)}-${ten.substring(6)}" else phone.orEmpty()
+    }
+
+    /** Where tapping the notification goes: the conversation, or the inbox. */
+    fun openUrl(serverUrl: String, url: String?): String {
+        val base = serverUrl.trimEnd('/')
+        val path = url?.takeIf { it.startsWith("/") } ?: "/app/conversations"
+        return base + path
+    }
+
+    /** Server times are ISO-8601; null when unreadable. */
+    fun parseIsoMs(value: String?): Long? = try {
+        if (value.isNullOrBlank()) null else Instant.parse(value).toEpochMilli()
+    } catch (_: Exception) {
+        null
+    }
 }

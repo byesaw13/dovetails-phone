@@ -16,7 +16,7 @@ class Store(context: Context) : SQLiteOpenHelper(context.applicationContext, "do
         db.execSQL(
             """CREATE TABLE events (
                  id TEXT PRIMARY KEY,
-                 kind TEXT NOT NULL,          -- sms_in | sms_out | call | location
+                 kind TEXT NOT NULL,          -- sms_in | sms_out | call | location | alert_ack | conv_done
                  payload TEXT NOT NULL,       -- JSON for the server
                  attempts INTEGER NOT NULL DEFAULT 0,
                  next_at INTEGER NOT NULL DEFAULT 0,
@@ -68,6 +68,24 @@ class Store(context: Context) : SQLiteOpenHelper(context.applicationContext, "do
             put("next_at", System.currentTimeMillis() + Logic.backoffMs(attempts))
         }
         writableDatabase.update("events", v, "id = ?", arrayOf(id))
+    }
+
+    fun hasEvent(id: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM events WHERE id = ?", arrayOf(id)).use { it.moveToFirst() }
+
+    /**
+     * True when the app sent an outbox text (FSM on-the-way, reminder, invoice)
+     * to this number since [sinceMs]. Those land in the Sent folder too, but
+     * are not Nick replying (TASK-289).
+     */
+    fun sentFromOutboxTo(phone: String, sinceMs: Long): Boolean {
+        val key = Logic.conversationKey(phone) ?: return false
+        readableDatabase.rawQuery(
+            "SELECT phone FROM sends WHERE created_at >= ?", arrayOf(sinceMs.toString()),
+        ).use { c ->
+            while (c.moveToNext()) if (Logic.conversationKey(c.getString(0)) == key) return true
+        }
+        return false
     }
 
     fun pendingEventCount(): Int =

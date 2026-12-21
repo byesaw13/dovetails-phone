@@ -6,11 +6,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 
 object Notifier {
     const val CHANNEL_SERVICE = "service"
-    const val CHANNEL_CUSTOMER = "customer_texts"
     const val SERVICE_ID = 1
     /** LocationService. A second foreground service needs its own id. */
     const val LOCATION_ID = 2
@@ -22,11 +20,21 @@ object Notifier {
                 description = "Shows while Dovetails Phone is connected to the FSM."
             },
         )
+        // TASK-289: customer texts are one notification per conversation, on two channels.
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_CUSTOMER, "Customer texts", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "A customer texted the business line."
+            NotificationChannel(Logic.CHANNEL_ALERTS, "Customer alerts", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "A customer text that needs you: new customer, job request, urgent, cancellation, approval, or a reminder."
             },
         )
+        nm.createNotificationChannel(
+            NotificationChannel(Logic.CHANNEL_QUIET, "Customer texts", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Every text on the business line, shown quietly: no sound, no vibration, no pop-up."
+                setSound(null, null)
+                enableVibration(false)
+            },
+        )
+        // 1.2.x rang once per text on this channel.
+        nm.deleteNotificationChannel(Logic.CHANNEL_OLD_CUSTOMER)
     }
 
     fun serviceNotification(context: Context, text: String): Notification {
@@ -40,39 +48,5 @@ object Notifier {
             .setContentIntent(open)
             .setOngoing(true)
             .build()
-    }
-
-    /** The FSM's summary of a customer text, with its suggested reply one tap away. */
-    fun customerText(
-        context: Context,
-        key: String,
-        title: String,
-        body: String,
-        phone: String,
-        reply: String?,
-        clientId: String?,
-    ) {
-        val prefs = Prefs(context)
-        val notifId = key.hashCode()
-        val target = if (clientId != null) "${prefs.serverUrl}/app/clients/$clientId" else "${prefs.serverUrl}/app"
-        val open = PendingIntent.getActivity(
-            context, notifId, Intent(Intent.ACTION_VIEW, Uri.parse(target)), PendingIntent.FLAG_IMMUTABLE,
-        )
-        val b = Notification.Builder(context, CHANNEL_CUSTOMER)
-            .setSmallIcon(R.drawable.ic_stat_phone)
-            .setContentTitle(title)
-            .setContentText(body.lineSequence().firstOrNull() ?: body)
-            .setStyle(Notification.BigTextStyle().bigText(body))
-            .setContentIntent(open)
-            .setAutoCancel(true)
-        if (!reply.isNullOrBlank()) {
-            val send = Intent(context, ReplyReceiver::class.java)
-                .putExtra(ReplyReceiver.EXTRA_PHONE, phone)
-                .putExtra(ReplyReceiver.EXTRA_TEXT, reply)
-                .putExtra(ReplyReceiver.EXTRA_NOTIFICATION, notifId)
-            val pi = PendingIntent.getBroadcast(context, notifId, send, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            b.addAction(Notification.Action.Builder(null, "Send suggested reply", pi).build())
-        }
-        context.getSystemService(NotificationManager::class.java).notify(notifId, b.build())
     }
 }
