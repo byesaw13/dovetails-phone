@@ -40,6 +40,8 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
         val uri = Uri.parse("content://sms")
         if (prefs.smsCheckpoint < 0) prefs.smsCheckpoint = baselineId(uri, "_id", "date")
         val start = prefs.smsCheckpoint
+        val notifiedThrough = prefs.smsNotifiedThrough
+        var notifiedMax = maxOf(notifiedThrough, start)
         val rows = mutableListOf<Logic.SmsRow>()
         queryWithSim(
             uri,
@@ -68,7 +70,7 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
                             .put("external_id", "phone-sms-in:$eventId")
                             .toString(),
                     )
-                    customerText(address, body, date, subId)
+                    if (Logic.notifyNewRow(id, notifiedThrough, start)) customerText(address, body, date, subId)
                 } else {
                     store.addEvent(
                         eventId, "sms_out",
@@ -79,10 +81,12 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
                             .put("sent_at", Logic.iso(date))
                             .toString(),
                     )
-                    ownText(address, date, subId)
+                    if (Logic.notifyNewRow(id, notifiedThrough, start)) ownText(address, date, subId)
                 }
+                notifiedMax = maxOf(notifiedMax, id)
             }
         }
+        prefs.smsNotifiedThrough = notifiedMax
         prefs.smsCheckpoint = Logic.nextSmsCheckpoint(rows, start, System.currentTimeMillis())
     }
 
@@ -197,7 +201,7 @@ class Scanner(private val context: Context, private val prefs: Prefs, private va
         val fromOutbox = store.sentFromOutboxTo(phone, dateMs - Logic.OUTBOX_MATCH_MS)
         if (!Logic.cancelOnOwnText(dateMs, now, subId, prefs.subscriptionId, fromOutbox)) return
         try {
-            Conversations.cancel(context, key)
+            Conversations.onOwnText(context, key, dateMs)
         } catch (e: Exception) {
             Log.w("DovetailsPhone", "cancel notification failed", e)
         }

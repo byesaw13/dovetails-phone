@@ -490,4 +490,26 @@ class LogicTest {
         assertEquals(1_766_329_200_000L, Logic.parseIsoMs("2025-12-21T15:00:00.000Z"))
         assertNull(Logic.parseIsoMs("not a time"))
     }
+
+    @Test
+    fun aReReadSmsRowDoesNotNotifyAgain() {
+        // The checkpoint waits at 10 behind a sending text; rows 11-12 were handled last pass.
+        assertFalse(Logic.notifyNewRow(11, notifiedThrough = 12, scanStart = 10))
+        assertFalse(Logic.notifyNewRow(12, notifiedThrough = 12, scanStart = 10))
+        assertTrue(Logic.notifyNewRow(13, notifiedThrough = 12, scanStart = 10))
+        // First run after the upgrade: nothing handled yet, start from the checkpoint.
+        assertFalse(Logic.notifyNewRow(10, notifiedThrough = -1, scanStart = 10))
+        assertTrue(Logic.notifyNewRow(11, notifiedThrough = -1, scanStart = 10))
+    }
+
+    @Test
+    fun effectsApplyInTimeOrderAcrossSmsAndMms() {
+        // An MMS from the customer at t=100, then Nick's SMS reply at t=200, scanned SMS first.
+        assertTrue(Logic.applyOwnText(200, lastCustomerTextAt = 0))
+        assertFalse(Logic.applyCustomerText(100, lastOwnTextAt = 200)) // already answered
+        // A customer SMS at t=300 after Nick's MMS at t=250, scanned SMS first.
+        assertTrue(Logic.applyCustomerText(300, lastOwnTextAt = 0))
+        assertFalse(Logic.applyOwnText(250, lastCustomerTextAt = 300)) // the newer text stays
+        assertTrue(Logic.applyOwnText(300, lastCustomerTextAt = 300))
+    }
 }

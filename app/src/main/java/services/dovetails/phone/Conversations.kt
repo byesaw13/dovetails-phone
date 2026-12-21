@@ -72,6 +72,8 @@ object Conversations {
         val key = Logic.conversationKey(phone) ?: return
         val notes = Notes(context)
         val note = notes.get(key)
+        // Already answered (a newer own text was seen first, e.g. SMS scanned before MMS).
+        if (!Logic.applyCustomerText(dateMs, note.lastOwnTextAt)) return
         val showing = showingChannel(context, key)
         val wasShowing = showing != null
         val merged = Logic.mergeThread(
@@ -82,6 +84,7 @@ object Conversations {
         // A new text makes the old suggestion stale; the FSM sends a fresh one if it alerts.
         val next = note.copy(
             phone = phone,
+            lastCustomerTextAt = maxOf(note.lastCustomerTextAt, dateMs),
             messages = merged,
             suggestion = null,
             title = if (showing == Logic.CHANNEL_ALERTS) note.title else null,
@@ -124,6 +127,14 @@ object Conversations {
         val notes = Notes(context)
         val key = Logic.conversationKey(phone) ?: notes.keyForConversation(conversationId) ?: return
         cancel(context, key)
+    }
+
+    /** Nick texted the number: cancel, unless a customer text came after his. */
+    fun onOwnText(context: Context, key: String, dateMs: Long) {
+        val notes = Notes(context)
+        val note = notes.get(key)
+        notes.put(key, note.copy(lastOwnTextAt = maxOf(note.lastOwnTextAt, dateMs)))
+        if (Logic.applyOwnText(dateMs, note.lastCustomerTextAt)) cancel(context, key)
     }
 
     /** Take the conversation's notification away; keep the name and FSM id for next time. */
@@ -275,6 +286,9 @@ object Conversations {
         val suggestion: String? = null,
         val alertId: String? = null,
         val messages: List<Logic.Msg> = emptyList(),
+        /** Newest customer text and own text seen for this number (ms), kept across cancels. */
+        val lastCustomerTextAt: Long = 0L,
+        val lastOwnTextAt: Long = 0L,
     )
 
     /** Notes per conversation key, in their own small prefs file. */
@@ -296,6 +310,7 @@ object Conversations {
                     phone = o.str("phone"), name = o.str("name"), conversationId = o.str("conversation_id"),
                     url = o.str("url"), title = o.str("title"), body = o.str("body"),
                     suggestion = o.str("suggestion"), alertId = o.str("alert_id"), messages = msgs,
+                    lastCustomerTextAt = o.optLong("last_in", 0L), lastOwnTextAt = o.optLong("last_own", 0L),
                 )
             } catch (_: Exception) {
                 Note()
@@ -306,6 +321,8 @@ object Conversations {
             val arr = JSONArray()
             note.messages.forEach { arr.put(JSONObject().put("c", it.fromCustomer).put("t", it.text.take(1000)).put("a", it.atMs)) }
             val o = JSONObject().put("messages", arr)
+                .put("last_in", note.lastCustomerTextAt)
+                .put("last_own", note.lastOwnTextAt)
             note.phone?.let { o.put("phone", it) }
             note.name?.let { o.put("name", it) }
             note.conversationId?.let { o.put("conversation_id", it) }

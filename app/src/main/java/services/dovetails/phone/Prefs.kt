@@ -41,6 +41,15 @@ class Prefs(context: Context) {
         get() = p.getLong("sms_checkpoint", -1)
         set(v) = p.edit().putLong("sms_checkpoint", v).apply()
 
+    /**
+     * Highest SMS provider _id whose notification effect (quiet post or cancel)
+     * ran. The upload checkpoint can stay behind a sending text and re-read
+     * rows; their notifications must not come back (TASK-289). -1 = not yet.
+     */
+    var smsNotifiedThrough: Long
+        get() = p.getLong("sms_notified_through", -1)
+        set(v) = p.edit().putLong("sms_notified_through", v).apply()
+
     /** Highest MMS provider _id handled (picture and group texts). -1 = never scanned. */
     var mmsCheckpoint: Long
         get() = p.getLong("mms_checkpoint", -1)

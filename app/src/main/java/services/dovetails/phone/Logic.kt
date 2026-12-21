@@ -385,6 +385,24 @@ object Logic {
     fun cancelOnOwnText(dateMs: Long, nowMs: Long, rowSub: Int, chosenSub: Int, fromOutbox: Boolean): Boolean =
         !fromOutbox && freshText(dateMs, nowMs) && onBusinessSim(rowSub, chosenSub)
 
+    /**
+     * SMS rows are re-read while the upload checkpoint waits behind a text
+     * still sending. A row's notification effect runs once: only rows past
+     * the last one handled (or past the checkpoint the scan started from).
+     */
+    fun notifyNewRow(rowId: Long, notifiedThrough: Long, scanStart: Long): Boolean =
+        rowId > maxOf(notifiedThrough, scanStart)
+
+    /**
+     * SMS and MMS are scanned one after the other, so effects can arrive out
+     * of order. A customer text older than Nick's last text to them is
+     * already answered: no notification.
+     */
+    fun applyCustomerText(dateMs: Long, lastOwnTextAt: Long): Boolean = dateMs > lastOwnTextAt
+
+    /** Nick's text cancels only if no customer text came after it. */
+    fun applyOwnText(dateMs: Long, lastCustomerTextAt: Long): Boolean = dateMs >= lastCustomerTextAt
+
     /** One message in a conversation notification. */
     data class Msg(val fromCustomer: Boolean, val text: String, val atMs: Long)
 
