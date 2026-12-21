@@ -11,11 +11,14 @@ import org.json.JSONObject
 
 /**
  * One pass of everything: read the logs, upload what is queued, report sends,
- * pull new texts to send, check in. Safe to call from the service, workers and
+ * pull new texts to send, send Mark done taps, pull conversation alerts, check in. Safe to call from the service, workers and
  * receivers at once; passes run one at a time.
  */
 object SyncEngine {
     private const val TAG = "DovetailsPhone"
+    /** Store kinds (TASK-289): an alert id to ack, a conversation id to mark done. */
+    const val KIND_ACK = "alert_ack"
+    const val KIND_DONE = "conv_done"
     private val mutex = Mutex()
 
     data class Status(val pendingUploads: Int, val lastError: String)
@@ -35,20 +38,26 @@ object SyncEngine {
             }
         }
         step("Scan") { Scanner(context, prefs, store).scanAll() }
-        step("Texts in") { uploadInbound(context, api, store) }
+        step("Texts in") { uploadInbound(api, store) }
         step("Calls") { uploadBatch(api, store, "call", "/api/internal/phone/calls", "calls") }
         step("Texts out") { uploadBatch(api, store, "sms_out", "/api/internal/phone/texts", "texts") }
         step("Location") { uploadLocations(api, store) }
         step("Reports") { flushReports(context, api, store) }
         step("Outbox") { pullOutbox(context, api, prefs) }
+        step("Mark done") { flushDone(api, store) }
+        step("Alerts") { pullAlerts(context, api, store) }
         step("Reports") { flushReports(context, api, store) }
         if (checkIn) step("Check-in") { checkIn(context, api, prefs, store) }
         prefs.lastError = error
         Status(store.pendingEventCount(), error)
     }
 
-    /** Customer texts go one at a time through the FSM's sorting; its summary becomes a notification. */
-    private fun uploadInbound(context: Context, api: Api, store: Store) {
+    /**
+     * Customer texts go one at a time through the FSM's sorting. The phone
+     * already showed the quiet notification (Scanner); alerts come from
+     * [pullAlerts], never from this response (TASK-289).
+     */
+    private fun uploadInbound(api: Api, store: Store) {
         for (event in store.dueEvents("sms_in", 20)) {
             val payload = JSONObject(event.payload)
             val res = try {
@@ -57,10 +66,7 @@ object SyncEngine {
                 store.retryLater(event.id, event.attempts); throw e
             }
             when {
-                res.ok -> {
-                    store.deleteEvent(event.id)
-                    notifyIfBusiness(context, event.id, payload.getString("phone"), res.json)
-                }
+                res.ok -> store.deleteEvent(event.id)
                 res.code == 401 -> throw IllegalStateException("Server refused the key")
                 res.code in 400..499 && event.attempts >= 5 -> store.deleteEvent(event.id)
                 else -> store.retryLater(event.id, event.attempts)
@@ -68,15 +74,73 @@ object SyncEngine {
         }
     }
 
-    private fun notifyIfBusiness(context: Context, key: String, phone: String, json: JSONObject?) {
-        if (json == null || json.optBoolean("duplicate") || json.optBoolean("skipped")) return
-        val n = json.optJSONObject("notification") ?: return
-        val reply = if (json.optBoolean("auto_replied")) null else json.optString("reply").takeIf { it.isNotBlank() }
-        Notifier.customerText(
-            context, key,
-            n.optString("title", "Customer text"), n.optString("body", ""),
-            phone, reply, json.optString("client_id").takeIf { it.isNotBlank() && it != "null" },
-        )
+    /**
+     * Conversation alerts (TASK-289): post or cancel, then ack. An alert the
+     * phone handled is remembered as a queued ack until the server takes it,
+     * so a lost ack never rings twice.
+     */
+    private fun pullAlerts(context: Context, api: Api, store: Store) {
+        flushAcks(api, store)
+        val res = api.get("/api/internal/phone/alerts")
+        if (res.code == 401) throw IllegalStateException("Server refused the key")
+        if (!res.ok) throw IllegalStateException("alerts answered ${res.code}")
+        val alerts = res.json?.optJSONArray("alerts") ?: return
+        for (i in 0 until alerts.length()) {
+            val o = alerts.optJSONObject(i) ?: continue
+            val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
+            val ackId = "ack:$id"
+            if (!store.hasEvent(ackId)) {
+                try {
+                    val alert = Conversations.parseAlert(o)
+                    if (alert.kind == "clear") Conversations.onServerClear(context, alert.phone, alert.conversationId)
+                    else Conversations.onServerAlert(context, alert)
+                } catch (e: Exception) {
+                    // A row the app cannot show is acked anyway, so it does not block the rest.
+                    Log.w(TAG, "alert $id not shown", e)
+                }
+                store.addEvent(ackId, KIND_ACK, id)
+            }
+        }
+        flushAcks(api, store)
+    }
+
+    private fun flushAcks(api: Api, store: Store) {
+        val events = store.dueEvents(KIND_ACK, 100)
+        if (events.isEmpty()) return
+        val ids = JSONArray()
+        events.forEach { ids.put(it.payload) }
+        val res = try {
+            api.post("/api/internal/phone/alerts/ack", JSONObject().put("ids", ids))
+        } catch (e: Exception) {
+            events.forEach { store.retryLater(it.id, it.attempts) }; throw e
+        }
+        when {
+            res.ok -> events.forEach { store.deleteEvent(it.id) }
+            res.code == 401 -> throw IllegalStateException("Server refused the key")
+            else -> {
+                events.forEach {
+                    if (res.code in 400..499 && it.attempts >= 5) store.deleteEvent(it.id) else store.retryLater(it.id, it.attempts)
+                }
+                throw IllegalStateException("ack answered ${res.code}")
+            }
+        }
+    }
+
+    /** Mark done taps, queued by [DoneReceiver]. A conversation that is gone (404) is dropped. */
+    private fun flushDone(api: Api, store: Store) {
+        for (event in store.dueEvents(KIND_DONE, 20)) {
+            val res = try {
+                api.post("/api/internal/phone/conversations/${event.payload}/done", JSONObject())
+            } catch (e: Exception) {
+                store.retryLater(event.id, event.attempts); throw e
+            }
+            when {
+                res.ok || res.code == 404 -> store.deleteEvent(event.id)
+                res.code == 401 -> throw IllegalStateException("Server refused the key")
+                res.code in 400..499 && event.attempts >= 5 -> store.deleteEvent(event.id)
+                else -> store.retryLater(event.id, event.attempts)
+            }
+        }
     }
 
     /** One location event per request. Any 2xx, including off and shadow, drops the row. */

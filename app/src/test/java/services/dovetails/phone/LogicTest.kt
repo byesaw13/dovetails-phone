@@ -354,4 +354,140 @@ class LogicTest {
         assertFalse(queued.payload.contains("external_id"))
         assertFalse(queued.payload.contains("recordOnly"))
     }
+
+    // ── Conversation notifications (TASK-289) ──────────────────────────────
+
+    @Test
+    fun oneConversationPerNumberWhateverTheFormat() {
+        assertEquals("6035550148", Logic.conversationKey("+1 (603) 555-0148"))
+        assertEquals("6035550148", Logic.conversationKey("6035550148"))
+        assertEquals("6035550148", Logic.conversationKey("16035550148"))
+        assertNull(Logic.conversationKey("22000")) // short code
+        assertNull(Logic.conversationKey("someone@example.com"))
+        assertNull(Logic.conversationKey(null))
+        assertEquals(Logic.notificationId("6035550148"), Logic.notificationId("6035550148"))
+        assertTrue(Logic.notificationId("6035550148") != Logic.notificationId("6035550149"))
+    }
+
+    @Test
+    fun notificationIdsNeverHitTheServiceIds() {
+        for (i in 0 until 5000) {
+            val id = Logic.notificationId("603555${i.toString().padStart(4, '0')}")
+            assertTrue(id !in 0..99)
+        }
+    }
+
+    @Test
+    fun alertsRingOnTheAlertChannelAndTextsAreQuiet() {
+        assertEquals(Logic.CHANNEL_ALERTS, Logic.channelFor(Logic.Kind.ALERT, null))
+        assertEquals(Logic.CHANNEL_ALERTS, Logic.channelFor(Logic.Kind.REMINDER, Logic.CHANNEL_QUIET))
+        assertEquals(Logic.CHANNEL_QUIET, Logic.channelFor(Logic.Kind.QUIET, null))
+        assertEquals(Logic.CHANNEL_QUIET, Logic.channelFor(Logic.Kind.QUIET, Logic.CHANNEL_QUIET))
+        // A new text while the alert is showing stays with the alert...
+        assertEquals(Logic.CHANNEL_ALERTS, Logic.channelFor(Logic.Kind.QUIET, Logic.CHANNEL_ALERTS))
+        // ...and does not ring again.
+        assertTrue(Logic.onlyAlertOnce(Logic.Kind.QUIET, null, "a1"))
+    }
+
+    @Test
+    fun aNewAlertRingsTheSameAlertAgainDoesNot() {
+        assertFalse(Logic.onlyAlertOnce(Logic.Kind.ALERT, "a2", "a1"))
+        assertFalse(Logic.onlyAlertOnce(Logic.Kind.ALERT, "a1", null))
+        assertFalse(Logic.onlyAlertOnce(Logic.Kind.REMINDER, "r1", "a1"))
+        assertTrue(Logic.onlyAlertOnce(Logic.Kind.ALERT, "a1", "a1"))
+    }
+
+    @Test
+    fun serverKinds() {
+        assertEquals(Logic.Kind.ALERT, Logic.serverKind("alert"))
+        assertEquals(Logic.Kind.REMINDER, Logic.serverKind("reminder"))
+        assertNull(Logic.serverKind("clear"))
+        assertNull(Logic.serverKind("other"))
+    }
+
+    @Test
+    fun buttonsReplySuggestionDoneCallAtMostThree() {
+        val phone = "+16035550148"
+        assertEquals(
+            listOf(Logic.Action.REPLY, Logic.Action.SEND_SUGGESTION, Logic.Action.MARK_DONE),
+            Logic.actionsFor(phone, "I can look Thursday. — Nick", "conv-1"),
+        )
+        assertEquals(
+            listOf(Logic.Action.REPLY, Logic.Action.MARK_DONE, Logic.Action.CALL),
+            Logic.actionsFor(phone, null, "conv-1"),
+        )
+        assertEquals(
+            listOf(Logic.Action.REPLY, Logic.Action.MARK_DONE, Logic.Action.CALL),
+            Logic.actionsFor(phone, "  ", "conv-1"),
+        )
+        // A quiet text from a number the FSM never alerted on: no Mark done.
+        assertEquals(listOf(Logic.Action.REPLY, Logic.Action.CALL), Logic.actionsFor(phone, null, null))
+        assertEquals(listOf(Logic.Action.MARK_DONE), Logic.actionsFor(null, "x", "conv-1"))
+        assertTrue(Logic.actionsFor(phone, "x", "conv-1").size <= Logic.MAX_ACTIONS)
+    }
+
+    @Test
+    fun onlyFreshTextsOnTheBusinessSimPostAQuietNotification() {
+        val phone = "+16035550148"
+        assertTrue(Logic.quietOnCustomerText(now - 60_000, now, 2, 2, phone))
+        assertTrue(Logic.quietOnCustomerText(now - 60_000, now, -1, 2, phone)) // SIM unknown
+        assertTrue(Logic.quietOnCustomerText(now - 60_000, now, 1, -1, phone)) // no SIM chosen
+        assertFalse(Logic.quietOnCustomerText(now - 60_000, now, 1, 2, phone)) // personal SIM
+        // The first scan after install reads 7 days back: no flood of notifications.
+        assertFalse(Logic.quietOnCustomerText(now - 2 * 3600_000L, now, 2, 2, phone))
+        assertFalse(Logic.quietOnCustomerText(now - 60_000, now, 2, 2, "22000"))
+    }
+
+    @Test
+    fun ownTextCancelsButAnOutboxSendDoesNot() {
+        assertTrue(Logic.cancelOnOwnText(now - 5_000, now, 2, 2, fromOutbox = false))
+        assertFalse(Logic.cancelOnOwnText(now - 5_000, now, 2, 2, fromOutbox = true))
+        assertFalse(Logic.cancelOnOwnText(now - 5_000, now, 1, 2, fromOutbox = false))
+        assertFalse(Logic.cancelOnOwnText(now - 3 * 3600_000L, now, 2, 2, fromOutbox = false))
+    }
+
+    @Test
+    fun threadMergesThePhonesAndTheServersCopyOfOneText() {
+        val phoneCopy = Logic.Msg(true, "can you fix the gate this week?", now - 120_000)
+        val server = listOf(
+            Logic.Msg(false, "See you Monday", now - 7200_000),
+            Logic.Msg(true, "can you fix the gate this week?", now - 100_000),
+        )
+        val merged = Logic.mergeThread(listOf(phoneCopy), server)
+        assertEquals(listOf("See you Monday", "can you fix the gate this week?"), merged.map { it.text })
+        // The same words a day later are a new message.
+        val later = Logic.mergeThread(merged, listOf(Logic.Msg(true, "can you fix the gate this week?", now + 86_400_000)))
+        assertEquals(3, later.size)
+    }
+
+    @Test
+    fun threadKeepsTheLastSixOldestFirst() {
+        val msgs = (0 until 9).map { Logic.Msg(it % 2 == 0, "t$it", now + it * 1000L) }.reversed()
+        val out = Logic.mergeThread(emptyList(), msgs)
+        assertEquals(listOf("t3", "t4", "t5", "t6", "t7", "t8"), out.map { it.text })
+        assertEquals(emptyList<Logic.Msg>(), Logic.mergeThread(emptyList(), listOf(Logic.Msg(true, "  ", now))))
+    }
+
+    @Test
+    fun customerNameFromTheServerTitle() {
+        assertEquals("Karen Smith", Logic.nameFromTitle("Job request: Karen Smith"))
+        assertEquals("(603) 555-0148", Logic.nameFromTitle("New customer: (603) 555-0148"))
+        assertEquals("Karen Smith", Logic.nameFromTitle("Karen Smith is waiting on a reply (4h)"))
+        assertNull(Logic.nameFromTitle("Hello"))
+        assertNull(Logic.nameFromTitle(""))
+        assertEquals("(603) 555-0148", Logic.formatPhone("+16035550148"))
+        assertEquals("22000", Logic.formatPhone("22000"))
+    }
+
+    @Test
+    fun tappingOpensTheConversation() {
+        assertEquals(
+            "https://app.mydovetails.com/app/conversations/abc",
+            Logic.openUrl("https://app.mydovetails.com/", "/app/conversations/abc"),
+        )
+        assertEquals("https://app.mydovetails.com/app/conversations", Logic.openUrl("https://app.mydovetails.com", null))
+        assertEquals("https://app.mydovetails.com/app/conversations", Logic.openUrl("https://app.mydovetails.com", "https://evil.example"))
+        assertEquals(1_766_329_200_000L, Logic.parseIsoMs("2025-12-21T15:00:00.000Z"))
+        assertNull(Logic.parseIsoMs("not a time"))
+    }
 }
